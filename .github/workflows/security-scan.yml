@@ -1,5 +1,14 @@
-# Reusable security scan: Gitleaks (secrets, full git history) and Trivy (file system).
-# First use: both jobs report findings and never fail the calling run.
+# Reusable security scan: Gitleaks (secrets, full git history) and Trivy (file system, vulnerabilities).
+#
+# Gating (only on findings that are new):
+# - Gitleaks: if the caller has .gitleaks-baseline.json at its root, findings in that baseline are
+#   accepted and any other finding fails the job. Without the file, report only.
+# - Trivy: vulnerabilities with a fix available. Ids listed in the caller's .trivyignore are accepted.
+#   On pull_request the base branch is scanned too, and the job fails only on a CRITICAL finding in
+#   the head that is not in the base. A finding the PR did not cause is listed for triage, not failed.
+#   On push (and any other event), report only.
+# Scanner steps continue on error (a tool download fault once failed the job). A separate gate step
+# reads the JSON report; if the report is missing it writes a warning in the job summary and does not block.
 name: Security scan
 
 on:
@@ -21,7 +30,6 @@ jobs:
           fetch-depth: 0
 
       - name: Install gitleaks (release binary, checksum verified)
-        # Report only: a tool download or scan error must not fail the caller; the summary says if no report was made.
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -36,11 +44,17 @@ jobs:
           tar -xzf "$tarball" gitleaks
           echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"
 
-      - name: Run gitleaks (report only)
+      - name: Run gitleaks
+        # --redact must stay on: the baseline was made redacted, and gitleaks compares Match/Secret only when redact is off.
         continue-on-error: true
         run: |
+          set -euo pipefail
           gitleaks version
-          gitleaks git . --redact --report-format json --report-path gitleaks-report.json --exit-code 0
+          if [ -f .gitleaks-baseline.json ]; then
+            gitleaks git . --redact --baseline-path .gitleaks-baseline.json --report-format json --report-path gitleaks-report.json --exit-code 1
+          else
+            gitleaks git . --redact --report-format json --report-path gitleaks-report.json --exit-code 0
+          fi
 
       - name: Upload gitleaks report
         if: always()
@@ -50,22 +64,44 @@ jobs:
           path: gitleaks-report.json
           if-no-files-found: warn
 
-      - name: Findings count
+      - name: Gate on new findings
         if: always()
         run: |
-          if [ -f gitleaks-report.json ]; then
-            count=$(jq 'length' gitleaks-report.json)
-          else
-            count="unknown (no report file)"
-          fi
-          echo "Gitleaks findings: $count"
+          set -euo pipefail
           {
             echo "### Gitleaks"
             echo ""
-            echo "Findings (full history): **$count**"
-            echo ""
-            echo "Report only on first use; the run is not failed. Full report: artifact \`gitleaks-report\`."
           } >> "$GITHUB_STEP_SUMMARY"
+          if [ ! -f gitleaks-report.json ]; then
+            echo "::warning title=Gitleaks::No report produced (tool failed to install or run). Not gated."
+            echo "**Warning:** no report produced (tool failed to install or run). This run is not gated; check the log." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          count=$(jq 'length' gitleaks-report.json)
+          if [ -f .gitleaks-baseline.json ]; then
+            accepted=$(jq 'length' .gitleaks-baseline.json)
+            {
+              echo "Accepted (in \`.gitleaks-baseline.json\`): **$accepted**"
+              echo ""
+              echo "New findings (full history, not in the baseline): **$count**"
+              echo ""
+              if [ "$count" -gt 0 ]; then
+                echo "| Rule | File | Line | Commit |"
+                echo "|---|---|---|---|"
+                jq -r '.[] | "| \(.RuleID) | \(.File) | \(.StartLine) | \(.Commit[0:12]) |"' gitleaks-report.json
+              fi
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$count" -gt 0 ]; then
+              echo "::error title=Gitleaks::$count new finding(s) not in the baseline."
+              exit 1
+            fi
+          else
+            {
+              echo "Findings (full history): **$count**"
+              echo ""
+              echo "No \`.gitleaks-baseline.json\` in the caller: report only."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
 
   trivy:
     name: Trivy
@@ -74,51 +110,107 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Trivy file-system scan (table)
+      - name: Trivy scan (head)
+        # Reads ./.trivyignore (accepted ids) by default.
         continue-on-error: true
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
-          format: table
-          exit-code: "0"
-
-      - name: Trivy file-system scan (JSON report)
-        continue-on-error: true
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: fs
-          scan-ref: .
+          scanners: vuln
+          ignore-unfixed: true
           format: json
           output: trivy-report.json
           exit-code: "0"
+
+      - name: Checkout base branch (pull request only)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .base-tree
+
+      - name: Trivy scan (base, pull request only)
+        # Same settings; the head's .trivyignore applies to both scans.
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .base-tree
+          scanners: vuln
+          ignore-unfixed: true
+          format: json
+          output: trivy-base-report.json
+          exit-code: "0"
           skip-setup-trivy: true
 
-      - name: Upload trivy report
+      - name: Upload trivy reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: trivy-report
-          path: trivy-report.json
+          path: |
+            trivy-report.json
+            trivy-base-report.json
           if-no-files-found: warn
 
-      - name: Findings count by severity
+      - name: Gate on new CRITICAL findings
         if: always()
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
+          set -euo pipefail
+          {
+            echo "### Trivy (file system, vulnerabilities with a fix)"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
           if [ ! -f trivy-report.json ]; then
-            echo "No trivy-report.json produced" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=Trivy::No report produced (tool failed to install or run). Not gated."
+            echo "**Warning:** no report produced (tool failed to install or run). This run is not gated; check the log." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          list='[.Results[]? | .Target as $t | .Vulnerabilities[]? | {id: .VulnerabilityID, pkg: .PkgName, ver: .InstalledVersion, fix: .FixedVersion, sev: .Severity, target: $t}]'
+          jq "$list" trivy-report.json > head.json
+          gate=no
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -f trivy-base-report.json ]; then
+              jq "$list" trivy-base-report.json > base.json
+              gate=yes
+            else
+              echo "::warning title=Trivy::No base report; cannot tell new findings. Not gated."
+              echo "**Warning:** no base-branch report, so new findings cannot be told apart. Not gated." >> "$GITHUB_STEP_SUMMARY"
+              cp head.json base.json
+            fi
+          else
+            cp head.json base.json
+          fi
+          # New = in the head but not in the base (same vulnerability id and package).
+          jq --slurpfile base base.json '[.[] | select((.id + "|" + .pkg) as $k | ($base[0] | map(.id + "|" + .pkg) | index($k)) == null)]' head.json > new.json
+          newcrit=$(jq '[.[] | select(.sev == "CRITICAL")] | length' new.json)
           {
-            echo "### Trivy (file system)"
-            echo ""
-            echo "| Severity | Vulnerabilities | Secrets |"
+            echo "| Severity | Head | New in this PR |"
             echo "|---|---|---|"
             for s in CRITICAL HIGH MEDIUM LOW UNKNOWN; do
-              v=$(jq --arg s "$s" '[.Results[]?.Vulnerabilities[]? | select(.Severity == $s)] | length' trivy-report.json)
-              k=$(jq --arg s "$s" '[.Results[]?.Secrets[]? | select(.Severity == $s)] | length' trivy-report.json)
-              echo "| $s | $v | $k |"
+              h=$(jq --arg s "$s" '[.[] | select(.sev == $s)] | length' head.json)
+              n=$(jq --arg s "$s" '[.[] | select(.sev == $s)] | length' new.json)
+              echo "| $s | $h | $n |"
             done
             echo ""
-            echo "Report only on first use; the run is not failed. Full report: artifact \`trivy-report\`."
+            if [ "$EVENT_NAME" != "pull_request" ]; then
+              echo "Event \`$EVENT_NAME\`: report only (new is counted against a base only on pull requests)."
+              echo ""
+            fi
+            if [ "$(jq 'length' head.json)" -gt 0 ]; then
+              echo "| Id | Package | Installed | Fixed | Severity | New |"
+              echo "|---|---|---|---|---|---|"
+              jq -r --slurpfile new new.json '.[] | (.id + "|" + .pkg) as $k | "| \(.id) | \(.pkg) | \(.ver) | \(.fix) | \(.sev) | \(if ($new[0] | map(.id + "|" + .pkg) | index($k)) == null then "no (for triage)" else "yes" end) |"' head.json
+              echo ""
+            fi
+            echo "Accepted ids are listed in the caller's \`.trivyignore\` and are not shown. Fails only on a new CRITICAL in a pull request."
           } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$gate" = "yes" ] && [ "$newcrit" -gt 0 ]; then
+            echo "::error title=Trivy::$newcrit new CRITICAL finding(s) caused by this pull request."
+            exit 1
+          fi
