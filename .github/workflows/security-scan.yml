@@ -1,0 +1,119 @@
+# Reusable security scan: Gitleaks (secrets, full git history) and Trivy (file system).
+# First use: both jobs report findings and never fail the calling run.
+name: Security scan
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    name: Gitleaks
+    runs-on: ubuntu-latest
+    env:
+      GITLEAKS_VERSION: 8.30.1
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks (release binary, checksum verified)
+        run: |
+          set -euo pipefail
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          sums="gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          mkdir -p "$RUNNER_TEMP/gitleaks"
+          cd "$RUNNER_TEMP/gitleaks"
+          curl -sSfL -o "$tarball" "$base/$tarball"
+          curl -sSfL -o "$sums" "$base/$sums"
+          grep " ${tarball}\$" "$sums" | sha256sum -c -
+          tar -xzf "$tarball" gitleaks
+          echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"
+
+      - name: Run gitleaks (report only)
+        run: |
+          gitleaks version
+          gitleaks git . --redact --report-format json --report-path gitleaks-report.json --exit-code 0
+
+      - name: Upload gitleaks report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gitleaks-report
+          path: gitleaks-report.json
+          if-no-files-found: warn
+
+      - name: Findings count
+        if: always()
+        run: |
+          if [ -f gitleaks-report.json ]; then
+            count=$(jq 'length' gitleaks-report.json)
+          else
+            count="unknown (no report file)"
+          fi
+          echo "Gitleaks findings: $count"
+          {
+            echo "### Gitleaks"
+            echo ""
+            echo "Findings (full history): **$count**"
+            echo ""
+            echo "Report only on first use; the run is not failed. Full report: artifact \`gitleaks-report\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  trivy:
+    name: Trivy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Trivy file-system scan (table)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: table
+          exit-code: "0"
+
+      - name: Trivy file-system scan (JSON report)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: json
+          output: trivy-report.json
+          exit-code: "0"
+          skip-setup-trivy: true
+
+      - name: Upload trivy report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-report
+          path: trivy-report.json
+          if-no-files-found: warn
+
+      - name: Findings count by severity
+        if: always()
+        run: |
+          if [ ! -f trivy-report.json ]; then
+            echo "No trivy-report.json produced" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "### Trivy (file system)"
+            echo ""
+            echo "| Severity | Vulnerabilities | Secrets |"
+            echo "|---|---|---|"
+            for s in CRITICAL HIGH MEDIUM LOW UNKNOWN; do
+              v=$(jq --arg s "$s" '[.Results[]?.Vulnerabilities[]? | select(.Severity == $s)] | length' trivy-report.json)
+              k=$(jq --arg s "$s" '[.Results[]?.Secrets[]? | select(.Severity == $s)] | length' trivy-report.json)
+              echo "| $s | $v | $k |"
+            done
+            echo ""
+            echo "Report only on first use; the run is not failed. Full report: artifact \`trivy-report\`."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
