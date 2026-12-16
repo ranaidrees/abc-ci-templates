@@ -21,6 +21,8 @@ jobs:
           fetch-depth: 0
 
       - name: Install gitleaks (release binary, checksum verified)
+        # Report only: a tool download or scan error must not fail the caller; the summary says if no report was made.
+        continue-on-error: true
         run: |
           set -euo pipefail
           base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
@@ -35,6 +37,7 @@ jobs:
           echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"
 
       - name: Run gitleaks (report only)
+        continue-on-error: true
         run: |
           gitleaks version
           gitleaks git . --redact --report-format json --report-path gitleaks-report.json --exit-code 0
@@ -72,6 +75,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Trivy file-system scan (table)
+        continue-on-error: true
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
@@ -80,6 +84,7 @@ jobs:
           exit-code: "0"
 
       - name: Trivy file-system scan (JSON report)
+        continue-on-error: true
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
